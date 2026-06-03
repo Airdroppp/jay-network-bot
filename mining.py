@@ -19,15 +19,11 @@ import uuid
 
 try:
     import websockets
-except ImportError:
-    os.system("pip3 install websockets -q")
-    import websockets
-
-try:
     import aiohttp
+    import aiohttp_socks
 except ImportError:
-    os.system("pip3 install aiohttp -q")
-    import aiohttp
+    print("pip3 install websockets aiohttp aiohttp_socks")
+    sys.exit(1)
 
 try:
     from bip_utils import Bip44, Bip44Coins, Bip39SeedGenerator, Bip44Changes, Bech32Encoder
@@ -127,7 +123,7 @@ def gen_fingerprint(index):
     ua = USER_AGENTS[index % len(USER_AGENTS)]
     screen = SCREENS[index % len(SCREENS)]
     tz = TIMEZONES[index % len(TIMEZONES)]
-    device_id = f"device_{hashlib.md5(f'jay_mining_{index}'.encode()).hexdigest()[:16]}"
+    device_id = f"device_{int(time.time()*1000)}_{os.urandom(8).hex()}"
     fp_hash = hashlib.sha256(f"{ua}{screen}{tz}{device_id}".encode()).hexdigest()[:32]
     return {"ua": ua, "screen": screen, "tz": tz, "device_id": device_id, "fingerprint": fp_hash}
 
@@ -161,7 +157,7 @@ def format_hashrate(h):
 
 def ws_is_open(ws):
     try:
-        return ws.state == websockets.State.OPEN
+        return not ws.closed
     except:
         return False
 
@@ -256,10 +252,10 @@ async def heartbeat_loop(ws, session_id, device_id):
         while True:
             await asyncio.sleep(HEARTBEAT_INTERVAL)
             if ws_is_open(ws):
-                await ws.send(json.dumps({
+                await ws.send_json({
                     "type": "ping",
                     "payload": {"sessionId": session_id, "deviceId": device_id, "timestamp": int(time.time() * 1000)}
-                }))
+                })
     except asyncio.CancelledError:
         pass
     except:
@@ -285,7 +281,7 @@ async def submit_shares(ws, stats, session_id, device_id):
         stats.shares_submitted += 1
 
         try:
-            await ws.send(json.dumps({
+            await ws.send_json({
                 "type": "submit_share",
                 "payload": {
                     "nonce": nonce, "hash": hash_val, "timestamp": timestamp,
@@ -293,7 +289,7 @@ async def submit_shares(ws, stats, session_id, device_id):
                     "sessionId": session_id, "deviceId": device_id,
                     "minerId": stats.miner_id or None,
                 }
-            }))
+            })
             print(f"  [{stats.name}] Share #{stats.shares_submitted} (hr={format_hashrate(stats.hashrate)})")
         except:
             break
@@ -326,108 +322,119 @@ async def mining_loop(stats):
         full_ws_url = f"{ws_url}?token={token}&session={session_id}&device={device_id}"
 
         try:
-            ws_kwargs = {
-                "origin": "https://mining.thejaynetwork.com",
-                "additional_headers": {"User-Agent": fp["ua"]},
-                "ping_interval": None, "ping_timeout": None, "close_timeout": 5,
-            }
-            # websockets uses 'extra_headers' for proxy auth if needed
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+
             if proxy_url:
-                ws_kwargs["proxy"] = proxy_url
+                connector = aiohttp_socks.ProxyConnector.from_url(proxy_url, ssl=ssl_ctx)
+            else:
+                connector = aiohttp.TCPConnector(ssl=ssl_ctx)
 
-            async with websockets.connect(full_ws_url, **ws_kwargs) as ws:
-                stats.connected = True
-                print(f"[{tag}] Connected!")
+            async with aiohttp.ClientSession(connector=connector) as session:
+                async with session.ws_connect(
+                    full_ws_url,
+                    origin="https://mining.thejaynetwork.com",
+                    headers={"User-Agent": fp["ua"]},
+                    heartbeat=None,
+                    timeout=aiohttp.ClientTimeout(total=30, sock_connect=15),
+                ) as ws:
+                    stats.connected = True
+                    print(f"[{tag}] Connected!")
 
-                await ws.send(json.dumps({
-                    "type": "auth",
-                    "payload": {"wallet": wallet, "sessionId": session_id,
-                                "deviceId": device_id, "fingerprint": fp["fingerprint"]}
-                }))
+                    await ws.send_json({
+                        "type": "auth",
+                        "payload": {"wallet": wallet, "sessionId": session_id,
+                                    "deviceId": device_id, "fingerprint": fp["fingerprint"]}
+                    })
 
-                heartbeat_task = asyncio.create_task(heartbeat_loop(ws, session_id, device_id))
-                share_count = 0
-                share_task = None
+                    heartbeat_task = asyncio.create_task(heartbeat_loop(ws, session_id, device_id))
+                    share_count = 0
+                    share_task = None
 
-                try:
-                    async for raw_msg in ws:
-                        try:
-                            msg = json.loads(raw_msg)
-                        except:
-                            continue
-
-                        msg_type = msg.get("type", "")
-                        data = msg.get("payload", msg.get("data", {}))
-
-                        if msg_type == "auth_success":
-                            mid = data.get("minerId") or ""
-                            if mid: stats.miner_id = mid
-                            print(f"[{tag}] Auth OK | minerId={mid[:16] if mid else 'N/A'}")
-                            await ws.send(json.dumps({
-                                "type": "start_mining",
-                                "payload": {
-                                    "wallet": wallet, "threads": THREADS,
-                                    "sessionId": session_id, "deviceId": device_id,
-                                    "minerId": mid or None, "isJayWalletBrowser": False,
-                                    "captchaToken": make_captcha_token(wallet),
-                                    "tokenGeneration": stats.token_gen,
-                                    "clientFingerprint": fp["fingerprint"],
-                                }
-                            }))
-
-                        elif msg_type == "mining_started":
-                            mid = data.get("minerId") or ""
-                            if mid: stats.miner_id = mid
-                            stats.mining = True
-                            print(f"[{tag}] Mining started!")
-
-                        elif msg_type == "new_work":
-                            stats.current_job_id = data.get("jobId", "")
-                            stats.current_difficulty = data.get("difficulty", 1_000_000)
-                            stats.step += 1
-                            if share_task is None or share_task.done():
-                                share_task = asyncio.create_task(submit_shares(ws, stats, session_id, device_id))
-
-                        elif msg_type == "share_accepted":
-                            stats.shares_accepted += 1
-                            share_count += 1
-                            print(f"[{tag}] Share #{share_count} OK (total: {stats.shares_accepted})")
-                            if share_count >= SHARES_BEFORE_REFRESH:
-                                break
-
-                        elif msg_type == "share_rejected":
-                            stats.shares_rejected += 1
-
-                        elif msg_type == "mining_reward":
-                            amount = float(data.get("amount", 0))
-                            stats.rewards_earned += amount
-                            print(f"[{tag}] Reward! +{amount:.6f} JAY")
-
-                        elif msg_type == "block_found":
-                            stats.blocks_found += 1
-                            print(f"[{tag}] BLOCK FOUND!")
-
-                        elif msg_type == "payout_sent":
-                            amount = float(data.get("amount", 0))
-                            print(f"[{tag}] Payout: {amount:.6f} JAY")
-
-                        elif msg_type in ("session_expired", "token_expired", "force_reconnect"):
-                            break
-
-                        elif msg_type == "error":
-                            if data.get("code") in ("SESSION_CONFLICT", "DEVICE_CONFLICT"):
-                                break
-
-                except websockets.ConnectionClosed:
-                    pass
-                finally:
-                    heartbeat_task.cancel()
-                    if share_task and not share_task.done():
-                        share_task.cancel()
                     try:
-                        await heartbeat_task
-                    except asyncio.CancelledError:
+                        async for raw_msg in ws:
+                            if raw_msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
+                                break
+                            if raw_msg.type != aiohttp.WSMsgType.TEXT:
+                                continue
+                            try:
+                                msg = json.loads(raw_msg.data)
+                            except:
+                                continue
+
+                            msg_type = msg.get("type", "")
+                            data = msg.get("payload", msg.get("data", {}))
+
+                            if msg_type == "auth_success":
+                                mid = data.get("minerId") or ""
+                                if mid: stats.miner_id = mid
+                                print(f"[{tag}] Auth OK | minerId={mid[:16] if mid else 'N/A'}")
+                                await ws.send_json({
+                                    "type": "start_mining",
+                                    "payload": {
+                                        "wallet": wallet, "threads": THREADS,
+                                        "sessionId": session_id, "deviceId": device_id,
+                                        "minerId": mid or None, "isJayWalletBrowser": False,
+                                        "captchaToken": make_captcha_token(wallet),
+                                        "tokenGeneration": stats.token_gen,
+                                        "clientFingerprint": fp["fingerprint"],
+                                    }
+                                })
+
+                            elif msg_type == "mining_started":
+                                mid = data.get("minerId") or ""
+                                if mid: stats.miner_id = mid
+                                stats.mining = True
+                                print(f"[{tag}] Mining started!")
+
+                            elif msg_type == "new_work":
+                                stats.current_job_id = data.get("jobId", "")
+                                stats.current_difficulty = data.get("difficulty", 1_000_000)
+                                stats.step += 1
+                                if share_task is None or share_task.done():
+                                    share_task = asyncio.create_task(submit_shares(ws, stats, session_id, device_id))
+
+                            elif msg_type == "share_accepted":
+                                stats.shares_accepted += 1
+                                share_count += 1
+                                print(f"[{tag}] Share #{share_count} OK (total: {stats.shares_accepted})")
+                                if share_count >= SHARES_BEFORE_REFRESH:
+                                    break
+
+                            elif msg_type == "share_rejected":
+                                stats.shares_rejected += 1
+
+                            elif msg_type == "mining_reward":
+                                amount = float(data.get("amount", 0))
+                                stats.rewards_earned += amount
+                                print(f"[{tag}] Reward! +{amount:.6f} JAY")
+
+                            elif msg_type == "block_found":
+                                stats.blocks_found += 1
+                                print(f"[{tag}] BLOCK FOUND!")
+
+                            elif msg_type == "payout_sent":
+                                amount = float(data.get("amount", 0))
+                                print(f"[{tag}] Payout: {amount:.6f} JAY")
+
+                            elif msg_type in ("session_expired", "token_expired", "force_reconnect"):
+                                break
+
+                            elif msg_type == "error":
+                                if data.get("code") in ("SESSION_CONFLICT", "DEVICE_CONFLICT"):
+                                    break
+
+                    except Exception:
                         pass
+                    finally:
+                        heartbeat_task.cancel()
+                        if share_task and not share_task.done():
+                            share_task.cancel()
+                        try:
+                            await heartbeat_task
+                        except asyncio.CancelledError:
+                            pass
 
         except Exception as e:
             print(f"[{tag}] WS error: {e}")
@@ -498,8 +505,12 @@ async def main():
         hist_total = sum(float(h.get("jay", h.get("amount", 0))) for h in history)
         print(f"  {st.name}: {balance:.6f} JAY | History: {len(history)} records, ~{hist_total:.6f}")
 
-    print(f"\nMining...\n")
-    tasks = [mining_loop(st) for st in miners] + [dashboard_loop(miners)]
+    async def staggered_mining(st, delay):
+        await asyncio.sleep(delay)
+        await mining_loop(st)
+
+    print(f"\nMining (staggered 10s per wallet)...\n")
+    tasks = [staggered_mining(st, i * 10) for i, st in enumerate(miners)] + [dashboard_loop(miners)]
     await asyncio.gather(*tasks)
 
 

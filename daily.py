@@ -97,7 +97,7 @@ def gen_fingerprint(index):
     screen = SCREENS[index % len(SCREENS)]
     tz = TIMEZONES[index % len(TIMEZONES)]
     lang = LANGUAGES[index % len(LANGUAGES)]
-    device_id = f"device_{hashlib.md5(f'jay_{index}'.encode()).hexdigest()[:16]}"
+    device_id = f"device_{int(time.time()*1000)}_{os.urandom(8).hex()}"
     fp_hash = hashlib.sha256(f"{ua}{screen}{tz}{device_id}".encode()).hexdigest()[:32]
     return {"ua": ua, "screen": screen, "tz": tz, "lang": lang, "device_id": device_id, "fingerprint": fp_hash}
 
